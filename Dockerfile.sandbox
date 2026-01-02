@@ -1,0 +1,36 @@
+FROM python:3.9-slim
+
+# Set environment variables
+ENV PYTHONUNBUFFERED=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    HOME=/home/metagpt
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    git \
+    curl \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user and group
+RUN groupadd -r metagpt -g 1000 && \
+    useradd -r -u 1000 -g metagpt -m -d /home/metagpt -s /bin/bash metagpt
+
+# Copy requirements and install Python dependencies
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
+    rm /tmp/requirements.txt
+
+# Create workspace directory
+RUN mkdir -p /workspace && \
+    chown -R metagpt:metagpt /workspace
+
+# Set working directory
+WORKDIR /workspace
+
+# Switch to non-root user
+USER metagpt
+
+# Keep container running
+CMD ["tail", "-f", "/dev/null"]

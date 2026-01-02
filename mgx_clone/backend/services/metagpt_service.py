@@ -7,8 +7,11 @@ Note: MetaGPT imports are done lazily to avoid config validation on startup.
 """
 import asyncio
 import logging
+import uuid
 from pathlib import Path
 from typing import Callable, Optional, TYPE_CHECKING, Any
+
+from .docker_sandbox import DockerSandbox, check_docker_available
 
 # Create logger for this module
 logger = logging.getLogger(__name__)
@@ -266,10 +269,10 @@ class MetaGPTService:
     """
     Service class to manage MetaGPT project generation.
     Provides a clean interface for the web API to interact with MetaGPT.
-    
+
     Supports interactive user clarification via ask_human_callback.
     """
-    
+
     def __init__(
         self,
         message_callback: Optional[Callable] = None,
@@ -277,10 +280,16 @@ class MetaGPTService:
         task_callback: Optional[Callable] = None,
         investment: float = 3.0,
         n_round: int = 5,
+        enable_sandbox: bool = True,
+        sandbox_cpu_limit: float = 2.0,
+        sandbox_memory_limit: str = "4g",
+        sandbox_timeout: int = 1800,
+        sandbox_network_mode: str = "bridge",
+        sandbox_image: str = "metagpt-sandbox:latest",
     ):
         """
         Initialize MetaGPT service.
-        
+
         Args:
             message_callback: Async callback for sending messages to frontend
                 Signature: async (agent: str, content: str, msg_type: str) -> None
@@ -290,12 +299,27 @@ class MetaGPTService:
                 Signature: async (tasks: list, current_task_id: str, current_assignee: str, instruction: str) -> None
             investment: Investment amount for the project
             n_round: Number of rounds for project generation
+            enable_sandbox: Enable Docker sandbox isolation
+            sandbox_cpu_limit: CPU cores limit for sandbox
+            sandbox_memory_limit: Memory limit for sandbox
+            sandbox_timeout: Timeout in seconds for sandbox
+            sandbox_network_mode: Network mode for sandbox
+            sandbox_image: Docker image for sandbox
         """
         self.message_callback = message_callback
         self.ask_human_callback = ask_human_callback
         self.task_callback = task_callback
         self.investment = investment
         self.n_round = n_round
+        self.enable_sandbox = enable_sandbox and check_docker_available()
+        self.sandbox_cpu_limit = sandbox_cpu_limit
+        self.sandbox_memory_limit = sandbox_memory_limit
+        self.sandbox_timeout = sandbox_timeout
+        self.sandbox_network_mode = sandbox_network_mode
+        self.sandbox_image = sandbox_image
+
+        if enable_sandbox and not self.enable_sandbox:
+            logger.warning("Docker sandbox requested but not available. Running without isolation.")
     
     async def generate_project(
         self,
@@ -304,11 +328,11 @@ class MetaGPTService:
     ) -> Path:
         """
         Generate a project based on natural language requirement.
-        
+
         Args:
             requirement: Natural language description of the project
             project_name: Optional project name
-            
+
         Returns:
             Path to the generated project workspace
         """
@@ -320,125 +344,140 @@ class MetaGPTService:
         from metagpt.roles.di.engineer2 import Engineer2
         from metagpt.roles.di.team_leader import TeamLeader
         from metagpt.team import Team
-        
+        from metagpt.const import DEFAULT_WORKSPACE_ROOT
+
         # 设置 TaskReporter 回调以捕获任务状态变化
         if self.task_callback:
             setup_task_reporter_callback(self.task_callback)
-        
+
         # Notify start
         if self.message_callback:
             await self.message_callback(
-                "System", 
-                f"Starting project generation: {project_name or 'New Project'}", 
-                "status"
-            )
-        
-        # Configure context
-        config.update_via_cli(
-            project_path="",
-            project_name=project_name,
-            inc=False,
-            reqa_file="",
-            max_auto_summarize_code=0
-        )
-        ctx = Context(config=config)
-        
-        # Create environment with callbacks
-        env = create_web_mgx_env(
-            context=ctx, 
-            message_callback=self.message_callback,
-            ask_human_callback=self.ask_human_callback
-        )
-        
-        # Create team with the web environment
-        company = Team(context=ctx, use_mgx=False)
-        company.env = env
-        env.context = ctx
-        
-        # Hire roles
-        roles = [
-            TeamLeader(),
-            ProductManager(),
-            Architect(),
-            Engineer2(),
-            DataAnalyst(),
-        ]
-        company.hire(roles)
-        
-        if self.message_callback:
-            role_names = [r.profile for r in roles]
-            await self.message_callback(
                 "System",
-                f"Team assembled: {', '.join(role_names)}",
+                f"Starting project generation: {project_name or 'New Project'}",
                 "status"
             )
-        
-        # Set investment
-        company.invest(self.investment)
-        
-        # Run project
-        if self.message_callback:
-            await self.message_callback(
-                "System",
-                f"Processing requirement: {requirement[:100]}...",
-                "status"
-            )
-        
-        await company.run(n_round=self.n_round, idea=requirement)
-        
-        # Get project path from context - use attribute access, not dict get
-        project_path = None
-        
-        # Method 1: Try to get from ctx.kwargs (set by PrepareDocuments action)
-        if hasattr(ctx.kwargs, 'project_path') and ctx.kwargs.project_path:
-            project_path = Path(ctx.kwargs.project_path)
-            logger.info(f"Got project_path from ctx.kwargs: {project_path}")
-        
-        # Method 2: Try to get from config
-        if not project_path or not project_path.exists():
+
+        # Create workspace directory
+        project_id = str(uuid.uuid4())
+        workspace_path = DEFAULT_WORKSPACE_ROOT / (project_name or f"project_{project_id[:8]}")
+        workspace_path.mkdir(parents=True, exist_ok=True)
+
+        # Initialize sandbox if enabled
+        sandbox = None
+        if self.enable_sandbox:
             try:
-                if config.project_path:
-                    project_path = Path(config.project_path)
-                    logger.info(f"Got project_path from config: {project_path}")
+                if self.message_callback:
+                    await self.message_callback(
+                        "System",
+                        "Initializing secure sandbox environment...",
+                        "status"
+                    )
+
+                sandbox = DockerSandbox(
+                    project_id=project_id,
+                    workspace_path=workspace_path,
+                    cpu_limit=self.sandbox_cpu_limit,
+                    memory_limit=self.sandbox_memory_limit,
+                    timeout=self.sandbox_timeout,
+                    network_mode=self.sandbox_network_mode,
+                    image=self.sandbox_image
+                )
+                await sandbox.start()
+
+                logger.info(f"Sandbox started for project {project_id}")
             except Exception as e:
-                logger.warning(f"Failed to get project_path from config: {e}")
+                logger.error(f"Failed to start sandbox: {e}")
+                if self.message_callback:
+                    await self.message_callback(
+                        "System",
+                        f"Warning: Sandbox initialization failed. Running without isolation.",
+                        "status"
+                    )
+                sandbox = None
+
+        try:
+            # Configure context - use /workspace if sandbox, else real path
+            config.update_via_cli(
+                project_path="/workspace" if sandbox else str(workspace_path),
+                project_name=project_name,
+                inc=False,
+                reqa_file="",
+                max_auto_summarize_code=0
+            )
+            ctx = Context(config=config)
+
+            # Store sandbox in context for Terminal to access
+            if sandbox:
+                ctx.kwargs.sandbox = sandbox
         
-        # Method 3: Scan workspace for most recently created project
-        if not project_path or not project_path.exists():
-            try:
-                from metagpt.const import DEFAULT_WORKSPACE_ROOT
-                workspace_root = DEFAULT_WORKSPACE_ROOT
-                if workspace_root.exists():
-                    # Find the most recently modified directory
-                    project_dirs = [d for d in workspace_root.iterdir() if d.is_dir() and not d.name.startswith('.')]
-                    if project_dirs:
-                        # Sort by modification time, get the newest
-                        project_path = max(project_dirs, key=lambda x: x.stat().st_mtime)
-                        logger.info(f"Got project_path from workspace scan: {project_path}")
-            except Exception as e:
-                logger.warning(f"Failed to scan workspace: {e}")
+            # Create environment with callbacks
+            env = create_web_mgx_env(
+                context=ctx,
+                message_callback=self.message_callback,
+                ask_human_callback=self.ask_human_callback
+            )
+
+            # Create team with the web environment
+            company = Team(context=ctx, use_mgx=False)
+            company.env = env
+            env.context = ctx
+
+            # Hire roles
+            roles = [
+                TeamLeader(),
+                ProductManager(),
+                Architect(),
+                Engineer2(),
+                DataAnalyst(),
+            ]
+            company.hire(roles)
+
+            if self.message_callback:
+                role_names = [r.profile for r in roles]
+                await self.message_callback(
+                    "System",
+                    f"Team assembled: {', '.join(role_names)}",
+                    "status"
+                )
+
+            # Set investment
+            company.invest(self.investment)
+
+            # Run project
+            if self.message_callback:
+                await self.message_callback(
+                    "System",
+                    f"Processing requirement: {requirement[:100]}...",
+                    "status"
+                )
+
+            await company.run(n_round=self.n_round, idea=requirement)
+
+        finally:
+            # Cleanup sandbox
+            if sandbox:
+                try:
+                    if self.message_callback:
+                        await self.message_callback(
+                            "System",
+                            "Cleaning up sandbox environment...",
+                            "status"
+                        )
+                    await sandbox.stop()
+                    logger.info(f"Sandbox cleaned up for project {project_id}")
+                except Exception as e:
+                    logger.error(f"Error cleaning up sandbox: {e}")
         
-        # Method 4: Fallback to MetaGPT project root workspace
-        if not project_path or not project_path.exists():
-            metagpt_root = Path(__file__).parent.parent.parent.parent
-            workspace_root = metagpt_root / "workspace"
-            if workspace_root.exists():
-                project_dirs = [d for d in workspace_root.iterdir() if d.is_dir() and not d.name.startswith('.')]
-                if project_dirs:
-                    project_path = max(project_dirs, key=lambda x: x.stat().st_mtime)
-                    logger.info(f"Got project_path from fallback workspace: {project_path}")
-            else:
-                project_path = workspace_root / (project_name or "project")
-                logger.warning(f"Using fallback project_path: {project_path}")
-        
+        # Return workspace path (files are already in host directory via volume mount)
         if self.message_callback:
             await self.message_callback(
                 "System",
-                f"Project generated at: {project_path}",
+                f"Project generated at: {workspace_path}",
                 "complete"
             )
-        
-        return project_path
+
+        return workspace_path
     
     async def continue_project(
         self,
@@ -481,7 +520,7 @@ class MetaGPTService:
         # Read existing code context if workspace exists
         existing_code_context = ""
         workspace_path = Path(existing_workspace) if existing_workspace else None
-        
+
         if workspace_path and workspace_path.exists():
             if self.message_callback:
                 await self.message_callback(
@@ -490,7 +529,7 @@ class MetaGPTService:
                     "status"
                 )
             existing_code_context = await self._read_existing_code(workspace_path)
-        
+
         # Build enhanced requirement with existing code context
         enhanced_requirement = new_requirement
         if existing_code_context:
@@ -505,62 +544,112 @@ IMPORTANT: When making changes, consider the existing code structure above.
 Modify existing files when appropriate rather than creating entirely new ones.
 Maintain consistency with the existing coding style and architecture.
 """
-        
-        # Configure context - use incremental mode if workspace exists
-        config.update_via_cli(
-            project_path=str(workspace_path) if workspace_path else "",
-            project_name=project_name,
-            inc=bool(workspace_path and workspace_path.exists()),
-            reqa_file="",
-            max_auto_summarize_code=0
-        )
-        ctx = Context(config=config)
-        
-        # Create environment with callbacks
-        env = create_web_mgx_env(
-            context=ctx, 
-            message_callback=self.message_callback,
-            ask_human_callback=self.ask_human_callback
-        )
-        
-        # Create team
-        company = Team(context=ctx, use_mgx=False)
-        company.env = env
-        env.context = ctx
-        
-        # Hire roles
-        roles = [
-            TeamLeader(),
-            ProductManager(),
-            Architect(),
-            Engineer2(),
-            DataAnalyst(),
-        ]
-        company.hire(roles)
-        
-        if self.message_callback:
-            await self.message_callback(
-                "System",
-                "Team ready to process your request...",
-                "status"
+
+        # Initialize sandbox if enabled
+        sandbox = None
+        if self.enable_sandbox and workspace_path:
+            try:
+                if self.message_callback:
+                    await self.message_callback(
+                        "System",
+                        "Initializing secure sandbox environment...",
+                        "status"
+                    )
+
+                sandbox = DockerSandbox(
+                    project_id=project_id,
+                    workspace_path=workspace_path,
+                    cpu_limit=self.sandbox_cpu_limit,
+                    memory_limit=self.sandbox_memory_limit,
+                    timeout=self.sandbox_timeout,
+                    network_mode=self.sandbox_network_mode,
+                    image=self.sandbox_image
+                )
+                await sandbox.start()
+
+                logger.info(f"Sandbox started for project {project_id}")
+            except Exception as e:
+                logger.error(f"Failed to start sandbox: {e}")
+                if self.message_callback:
+                    await self.message_callback(
+                        "System",
+                        f"Warning: Sandbox initialization failed. Running without isolation.",
+                        "status"
+                    )
+                sandbox = None
+
+        try:
+            # Configure context - use incremental mode if workspace exists
+            config.update_via_cli(
+                project_path="/workspace" if sandbox else (str(workspace_path) if workspace_path else ""),
+                project_name=project_name,
+                inc=bool(workspace_path and workspace_path.exists()),
+                reqa_file="",
+                max_auto_summarize_code=0
             )
-        
-        company.invest(self.investment)
-        
-        # Run with enhanced requirement
-        await company.run(n_round=self.n_round, idea=enhanced_requirement)
-        
-        # Get updated project path
-        final_path = self._get_project_path(ctx, config, workspace_path)
-        
+            ctx = Context(config=config)
+
+            # Store sandbox in context for Terminal to access
+            if sandbox:
+                ctx.kwargs.sandbox = sandbox
+
+            # Create environment with callbacks
+            env = create_web_mgx_env(
+                context=ctx,
+                message_callback=self.message_callback,
+                ask_human_callback=self.ask_human_callback
+            )
+
+            # Create team
+            company = Team(context=ctx, use_mgx=False)
+            company.env = env
+            env.context = ctx
+
+            # Hire roles
+            roles = [
+                TeamLeader(),
+                ProductManager(),
+                Architect(),
+                Engineer2(),
+                DataAnalyst(),
+            ]
+            company.hire(roles)
+
+            if self.message_callback:
+                await self.message_callback(
+                    "System",
+                    "Team ready to process your request...",
+                    "status"
+                )
+
+            company.invest(self.investment)
+
+            # Run with enhanced requirement
+            await company.run(n_round=self.n_round, idea=enhanced_requirement)
+
+        finally:
+            # Cleanup sandbox
+            if sandbox:
+                try:
+                    if self.message_callback:
+                        await self.message_callback(
+                            "System",
+                            "Cleaning up sandbox environment...",
+                            "status"
+                        )
+                    await sandbox.stop()
+                    logger.info(f"Sandbox cleaned up for project {project_id}")
+                except Exception as e:
+                    logger.error(f"Error cleaning up sandbox: {e}")
+
         if self.message_callback:
             await self.message_callback(
                 "System",
-                f"Changes completed at: {final_path}",
+                f"Changes completed at: {workspace_path}",
                 "complete"
             )
-        
-        return final_path
+
+        return workspace_path
     
     async def _read_existing_code(self, workspace_path: Path) -> str:
         """Read and summarize existing code from workspace"""

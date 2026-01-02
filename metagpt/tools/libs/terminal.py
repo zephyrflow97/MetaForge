@@ -3,13 +3,16 @@ import os
 import re
 from asyncio import Queue
 from asyncio.subprocess import PIPE, STDOUT
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from metagpt.config2 import Config
 from metagpt.const import DEFAULT_WORKSPACE_ROOT, SWE_SETUP_PATH
 from metagpt.logs import logger
 from metagpt.tools.tool_registry import register_tool
 from metagpt.utils.report import END_MARKER_VALUE, TerminalReporter
+
+if TYPE_CHECKING:
+    from mgx_clone.backend.services.docker_sandbox import DockerSandbox
 
 
 @register_tool()
@@ -21,18 +24,33 @@ class Terminal:
     to use the `execute_in_conda_env` method.
     """
 
-    def __init__(self):
+    def __init__(self, sandbox: Optional['DockerSandbox'] = None):
         self.shell_command = ["bash"]  # FIXME: should consider windows support later
         self.command_terminator = "\n"
         self.stdout_queue = Queue(maxsize=1000)
         self.observer = TerminalReporter()
         self.process: Optional[asyncio.subprocess.Process] = None
+        # Docker sandbox for isolated execution - can be set later from context
+        self.sandbox = sandbox
         #  The cmd in forbidden_terminal_commands will be replace by pass ana return the advise. example:{"cmd":"forbidden_reason/advice"}
         self.forbidden_commands = {
             "run dev": "Use Deployer.deploy_to_public instead.",
             # serve cmd have a space behind it,
             "serve ": "Use Deployer.deploy_to_public instead.",
         }
+
+    def _get_sandbox(self):
+        """Get sandbox from context if not set directly"""
+        if self.sandbox:
+            return self.sandbox
+        # Try to get from context
+        try:
+            from metagpt.context import CONTEXT
+            if hasattr(CONTEXT, 'kwargs') and hasattr(CONTEXT.kwargs, 'sandbox'):
+                return CONTEXT.kwargs.sandbox
+        except Exception:
+            pass
+        return None
 
     async def _start_process(self):
         # Start a persistent shell process
@@ -68,6 +86,11 @@ class Terminal:
             str: The command's output or an empty string if `daemon` is True. Remember that
                  when `daemon` is True, use the `get_stdout_output` method to get the output.
         """
+        # If sandbox is enabled, execute in Docker container
+        sandbox = self._get_sandbox()
+        if sandbox:
+            return await self._run_command_in_sandbox(cmd, sandbox)
+
         if self.process is None:
             await self._start_process()
 
@@ -78,7 +101,7 @@ class Terminal:
             # "true" is a pass command in linux terminal.
             for index, command in enumerate(commands):
                 if cmd_name in command:
-                    output += f"Failed to execut {command}. {reason}\n"
+                    output += f"Failed to execute {command}. {reason}\n"
                     commands[index] = "true"
         cmd = " && ".join(commands)
 
@@ -94,6 +117,41 @@ class Terminal:
             output += await self._read_and_process_output(cmd)
 
         return output
+
+    async def _run_command_in_sandbox(self, cmd: str, sandbox) -> str:
+        """
+        Execute command in Docker sandbox.
+
+        Args:
+            cmd: Command to execute
+            sandbox: DockerSandbox instance
+
+        Returns:
+            Command output
+        """
+        # Filter forbidden commands
+        output = ""
+        commands = re.split(r"\s*&&\s*", cmd)
+        for cmd_name, reason in self.forbidden_commands.items():
+            for index, command in enumerate(commands):
+                if cmd_name in command:
+                    output += f"Failed to execute {command}. {reason}\n"
+                    commands[index] = "true"
+        cmd = " && ".join(commands)
+
+        # Execute in sandbox
+        try:
+            exit_code, sandbox_output = await sandbox.exec_command(cmd)
+            output += sandbox_output
+
+            if exit_code != 0:
+                logger.warning(f"Command exited with code {exit_code}: {cmd[:50]}")
+
+            return output
+        except Exception as e:
+            error_msg = f"Error executing command in sandbox: {e}"
+            logger.error(error_msg)
+            return output + error_msg
 
     async def execute_in_conda_env(self, cmd: str, env, daemon=False) -> str:
         """
@@ -175,10 +233,10 @@ class Bash(Terminal):
     All custom functions in this class can ONLY be called via the `Bash.run` method.
     """
 
-    def __init__(self):
+    def __init__(self, sandbox: Optional['DockerSandbox'] = None):
         """init"""
         os.environ["SWE_CMD_WORK_DIR"] = str(Config.default().workspace.path)
-        super().__init__()
+        super().__init__(sandbox=sandbox)
         self.start_flag = False
 
     async def start(self):

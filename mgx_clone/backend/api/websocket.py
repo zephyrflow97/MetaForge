@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 
+from mgx_clone.backend.core.config import settings
 from mgx_clone.backend.core.security import get_user_id_from_token
 from mgx_clone.backend.services.metagpt_service import MetaGPTService
 from mgx_clone.backend.services.templates import generate_prompt_from_template, get_template
@@ -464,6 +465,12 @@ async def handle_create_project(client_id: str, message: dict):
             message_callback=message_callback,
             ask_human_callback=ask_human_cb,
             task_callback=task_callback,
+            enable_sandbox=settings.ENABLE_DOCKER_SANDBOX,
+            sandbox_cpu_limit=settings.SANDBOX_CPU_LIMIT,
+            sandbox_memory_limit=settings.SANDBOX_MEMORY_LIMIT,
+            sandbox_timeout=settings.SANDBOX_TIMEOUT,
+            sandbox_network_mode=settings.SANDBOX_NETWORK_MODE,
+            sandbox_image=settings.SANDBOX_IMAGE,
         )
         workspace_path = await service.generate_project(requirement, name)
         
@@ -672,6 +679,12 @@ Location: {workspace_path}
             message_callback=message_callback,
             ask_human_callback=ask_human_cb,
             task_callback=task_callback,
+            enable_sandbox=settings.ENABLE_DOCKER_SANDBOX,
+            sandbox_cpu_limit=settings.SANDBOX_CPU_LIMIT,
+            sandbox_memory_limit=settings.SANDBOX_MEMORY_LIMIT,
+            sandbox_timeout=settings.SANDBOX_TIMEOUT,
+            sandbox_network_mode=settings.SANDBOX_NETWORK_MODE,
+            sandbox_image=settings.SANDBOX_IMAGE,
         )
         workspace_path = await service.continue_project(
             project_id=project_id,
@@ -776,25 +789,31 @@ async def handle_regenerate_project(client_id: str, message: dict):
     
     try:
         await update_project_status(project_id, "running")
-        
+
         # Create ask_human callback for this project
         ask_human_cb = create_ask_human_callback(
             client_id=client_id,
             project_id=project_id,
             timeout=300.0
         )
-        
+
         # Re-run generation with original requirement (with task callback)
         service = MetaGPTService(
             message_callback=message_callback,
             ask_human_callback=ask_human_cb,
             task_callback=task_callback,
+            enable_sandbox=settings.ENABLE_DOCKER_SANDBOX,
+            sandbox_cpu_limit=settings.SANDBOX_CPU_LIMIT,
+            sandbox_memory_limit=settings.SANDBOX_MEMORY_LIMIT,
+            sandbox_timeout=settings.SANDBOX_TIMEOUT,
+            sandbox_network_mode=settings.SANDBOX_NETWORK_MODE,
+            sandbox_image=settings.SANDBOX_IMAGE,
         )
         workspace_path = await service.generate_project(
             requirement=project.get("requirement", ""),
             project_name=project.get("name", "")
         )
-        
+
         await update_project_workspace(project_id, str(workspace_path))
         await update_project_status(project_id, "completed")
         
@@ -1008,21 +1027,27 @@ async def handle_retry_project(client_id: str, message: dict):
             project_id=project_id,
             timeout=300.0
         )
-        
+
         # Re-run generation with original requirement (with task callback)
         service = MetaGPTService(
             message_callback=message_callback,
             ask_human_callback=ask_human_cb,
             task_callback=task_callback,
+            enable_sandbox=settings.ENABLE_DOCKER_SANDBOX,
+            sandbox_cpu_limit=settings.SANDBOX_CPU_LIMIT,
+            sandbox_memory_limit=settings.SANDBOX_MEMORY_LIMIT,
+            sandbox_timeout=settings.SANDBOX_TIMEOUT,
+            sandbox_network_mode=settings.SANDBOX_NETWORK_MODE,
+            sandbox_image=settings.SANDBOX_IMAGE,
         )
         workspace_path = await service.generate_project(
             requirement=project.get("requirement", ""),
             project_name=project.get("name", "")
         )
-        
+
         await update_project_workspace(project_id, str(workspace_path))
         await update_project_status(project_id, "completed")
-        
+
         # Send final progress
         final_states = [
             {"name": a["display"], "state": "completed", "description": a["description"]}

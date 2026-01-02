@@ -33,7 +33,15 @@ class Settings(BaseSettings):
     # Frontend URL for share links and password reset
     # 可通过环境变量 FRONTEND_URL 配置，如: "http://136.110.50.15:3000"
     FRONTEND_URL: str = os.environ.get("FRONTEND_URL", "http://localhost:3000")
-    
+
+    # Docker Sandbox Configuration
+    ENABLE_DOCKER_SANDBOX: bool = os.environ.get("ENABLE_DOCKER_SANDBOX", "true").lower() == "true"
+    SANDBOX_CPU_LIMIT: float = float(os.environ.get("SANDBOX_CPU_LIMIT", "2.0"))
+    SANDBOX_MEMORY_LIMIT: str = os.environ.get("SANDBOX_MEMORY_LIMIT", "4g")
+    SANDBOX_TIMEOUT: int = int(os.environ.get("SANDBOX_TIMEOUT", "1800"))  # 30 minutes
+    SANDBOX_NETWORK_MODE: str = os.environ.get("SANDBOX_NETWORK_MODE", "bridge")  # bridge, none, host
+    SANDBOX_IMAGE: str = os.environ.get("SANDBOX_IMAGE", "metagpt-sandbox:latest")
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

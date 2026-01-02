@@ -48,6 +48,7 @@ wrapt==1.15.0
 #aioboto3~=12.4.0  # Used by metagpt/utils/s3.py
 redis~=5.0.0 # Used by metagpt/utils/redis.py
 curl-cffi~=0.7.0
+docker~=7.0.0 # Used by mgx_clone/backend/services/docker_sandbox.py
 httplib2~=0.22.0
 websocket-client~=1.8.0
 aiofiles==23.2.1
